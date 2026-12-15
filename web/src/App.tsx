@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, setToken, setUnauthorizedHandler, tokenClaims } from './api';
+import { api, setReauthHandler, setToken, tokenClaims } from './api';
 import { AuditLogPage } from './audit/AuditLogPage';
 import { JobPage } from './audit/JobPage';
 import { BatchProvider } from './batch/BatchContext';
@@ -8,6 +8,8 @@ import { BrowsePage } from './browse/BrowsePage';
 import { HierarchyProvider } from './browse/hierarchy';
 import { ChevronDown, Logo } from './icons';
 import { LoginPage } from './pages/LoginPage';
+import { ReauthDialog } from './pages/ReauthDialog';
+import { isSameUser, reauthDelayMs } from './session';
 
 type Route = { page: 'browse' } | { page: 'audit' } | { page: 'job'; jobId: string };
 
@@ -52,7 +54,7 @@ function UserMenu({ email, onSignOut }: { email: string; onSignOut(): void }) {
 }
 
 export function App() {
-  const [session, setSession] = useState<{ token: string; email: string } | null>(null);
+  const [session, setSession] = useState<{ token: string; email: string; userId: string } | null>(null);
   const [route, setRoute] = useState<Route>(parseHash);
 
   useEffect(() => {
@@ -61,31 +63,78 @@ export function App() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
+  // One pending re-auth shared by the timer and every request that hit a 401: each waits on the same promise.
+  const reauth = useRef<{ promise: Promise<void>; resolve(): void; reject(err: Error): void } | null>(null);
+  const [reauthOpen, setReauthOpen] = useState(false);
+
+  const requestReauth = useCallback(() => {
+    if (!reauth.current) {
+      let resolve!: () => void;
+      let reject!: (err: Error) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      promise.catch(() => {}); // a sign-out with nobody waiting is not an unhandled rejection
+      reauth.current = { promise, resolve, reject };
+      setReauthOpen(true);
+    }
+    return reauth.current.promise;
+  }, []);
+
+  const finishReauth = (err?: Error) => {
+    const pending = reauth.current;
+    reauth.current = null;
+    setReauthOpen(false);
+    if (err) pending?.reject(err);
+    else pending?.resolve();
+  };
+
   const logout = useCallback(() => {
     setToken(null);
     setSession(null);
+    const pending = reauth.current;
+    reauth.current = null;
+    setReauthOpen(false);
+    pending?.reject(new Error('signed out'));
   }, []);
 
-  useEffect(() => setUnauthorizedHandler(logout), [logout]);
+  useEffect(() => setReauthHandler(requestReauth), [requestReauth]);
 
-  // 15-minute access token: when it expires, back to login (v1, no refresh tokens).
+  // 15-minute access token, no refresh tokens in v1: ask for the password again a couple of minutes before it
+  // expires, so nobody mapping a batch loses it to a fixed timer.
   useEffect(() => {
     if (!session) return;
-    const ms = tokenClaims(session.token).exp * 1000 - Date.now();
-    const timer = setTimeout(logout, Math.max(ms, 0));
+    const timer = setTimeout(() => void requestReauth().catch(() => {}),
+      reauthDelayMs(tokenClaims(session.token).exp, Date.now()));
     return () => clearTimeout(timer);
-  }, [session, logout]);
+  }, [session, requestReauth]);
 
   const login = async (email: string, password: string) => {
     const res = await api<{ accessToken: string }>('/auth/login', { body: { email, password } });
+    const claims = tokenClaims(res.accessToken);
     setToken(res.accessToken);
-    setSession({ token: res.accessToken, email: tokenClaims(res.accessToken).email ?? email });
+    setSession({ token: res.accessToken, email: claims.email ?? email, userId: claims.sub });
+  };
+
+  // Same user: swap the token in place. Everything keyed on the user (the batch) stays mounted.
+  const signInAgain = async (password: string) => {
+    if (!session) return;
+    const res = await api<{ accessToken: string }>('/auth/login', { body: { email: session.email, password } });
+    const claims = tokenClaims(res.accessToken);
+    if (!isSameUser(session.userId, claims.sub)) {
+      logout();
+      return;
+    }
+    setToken(res.accessToken);
+    setSession({ ...session, token: res.accessToken });
+    finishReauth();
   };
 
   if (!session) return <LoginPage onLogin={login} />;
 
   return (
-    <BatchProvider key={session.token}>
+    <BatchProvider key={session.userId}>
       <HierarchyProvider>
         <div className="shell">
           <header className="topbar">
@@ -103,6 +152,9 @@ export function App() {
             {route.page === 'job' && <JobPage jobId={route.jobId} />}
           </main>
           <UploadDialog />
+          {reauthOpen && (
+            <ReauthDialog email={session.email} exp={tokenClaims(session.token).exp} onSignIn={signInAgain} onSignOut={logout} />
+          )}
         </div>
       </HierarchyProvider>
     </BatchProvider>

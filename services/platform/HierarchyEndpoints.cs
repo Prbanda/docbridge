@@ -25,7 +25,49 @@ public static class HierarchyEndpoints
             .RequireAuthorization(AuthPolicies.Scope("memberships:read"));
         app.MapGet("/users/{userId:guid}/teams", GetUserTeams)
             .RequireAuthorization(AuthPolicies.Scope("memberships:read"));
+        app.MapPost("/binders/resolve", ResolveDestinations)
+            .RequireAuthorization(AuthPolicies.Scope("destinations:read"));
     }
+
+    public const int MaxResolveDestinations = 20;
+
+    /// <summary>
+    /// Submit-time destination check: for each (binder, folder) pair, the binder's owning team (null when the binder
+    /// doesn't exist) and whether the folder belongs to that binder. Capped at a job's 20 destinations, answered by one
+    /// primary-key query, so the work per call is constant. Membership is not checked here: the caller does that.
+    /// </summary>
+    private static async Task<IResult> ResolveDestinations(ResolveDestinationsRequest body, NpgsqlDataSource db)
+    {
+        var destinations = body.Destinations ?? [];
+        if (destinations.Count is 0 or > MaxResolveDestinations)
+        {
+            throw ApiException.BadRequest($"Between 1 and {MaxResolveDestinations} destinations are required");
+        }
+        if (destinations.Any(d => d.BinderId is null))
+        {
+            throw ApiException.BadRequest("Every destination needs binderId");
+        }
+        await using var conn = await db.OpenConnectionAsync();
+        var resolved = await conn.QueryAsync<ResolvedDestinationDto>(
+            """
+            SELECT d.binder_id, d.folder_id, b.team_id,
+                   (d.folder_id IS NULL OR (b.id IS NOT NULL AND f.id IS NOT NULL)) AS folder_ok
+            FROM unnest(@binderIds::uuid[], @folderIds::uuid[]) AS d(binder_id, folder_id)
+            LEFT JOIN binders b ON b.id = d.binder_id
+            LEFT JOIN folders f ON f.id = d.folder_id AND f.binder_id = d.binder_id
+            """, new
+            {
+                binderIds = destinations.Select(d => d.BinderId!.Value).ToArray(),
+                folderIds = destinations.Select(d => d.FolderId).ToArray(),
+            });
+        return Results.Ok(resolved);
+    }
+
+    public sealed record ResolveDestinationsRequest(List<ResolveDestinationInput>? Destinations);
+
+    public sealed record ResolveDestinationInput(Guid? BinderId, Guid? FolderId);
+
+    public sealed record ResolvedDestinationDto(Guid BinderId, Guid? FolderId, Guid? TeamId, bool FolderOk);
 
     /// <summary>G13: team ids of any user, so "requester shares a team with the submitter" is one list intersection.</summary>
     private static async Task<IResult> GetUserTeams(Guid userId, NpgsqlDataSource db)

@@ -12,18 +12,18 @@
 | :-- | :-- | :-- | :-- |
 | A1 | Multi-region platform? | One platform deployment. `region` is stored on `teams`/`tasks` but all deliveries route to the single platform URL. Multi-region routing is v2. | Blueprint Release 2, TDD schema note |
 | A2 | 30-day retention exactness | S3 lifecycle rule on object age → guarantee is "≥30 days after completion". Exact-to-completion sweep deferred to v2. | TDD Launch plan |
-| A3 | Refresh tokens | Not in v1. 15-min access token; expiry returns user to login. | TDD API design |
+| A3 | Refresh tokens | Not in v1. 15-min access token; the SPA re-prompts for the password 2 min before expiry and swaps the token in place, keeping the batch. A reload returns to login. | TDD API design |
 | A4 | Postgres version | Pin the newest major version **RDS Proxy** supports in our region at M0 (the proxy, required by ADR-011, lags new engine majors — that's the binding constraint, not the Postgres release line). Use the matching official Docker image locally. Since this will be ≥15, use one `UNIQUE NULLS NOT DISTINCT` constraint for the duplicate-destination guard instead of the partial-index pair (TDD's own noted simplification). | TDD data model note, ADR-011 |
 | A5 | Environments | `dev` first, end to end. `prod` applied only after M5 gates pass in dev. | TDD Launch plan |
 
 ## 2. Stack summary (all fixed by ADRs — no re-litigating)
 
-- **Services (Node.js/TypeScript, ECS Fargate):** `auth`, `platform`, `docbridge-api` — 3 deployables, one internal ALB, one PostgreSQL instance with 3 isolated logical DBs and per-service credentials (ADR-006/009/010).
+- **Services (C#/.NET 10, ASP.NET Core minimal APIs, ECS Fargate; ADR-017 replaces Node.js after M0):** `auth`, `platform`, `docbridge-api` — 3 deployables, one internal ALB, one PostgreSQL instance with 3 isolated logical DBs and per-service credentials (ADR-006/009/010).
 - **Workers (Lambda):** `fanout` (job queue), `delivery` (task queue), `ws` handlers ($connect/$disconnect/subscribe), DLQ consumers, EventBridge sweeper (ADR-011, TDD 2.5).
 - **Edge:** API Gateway HTTP API + JWT authorizer → VPC Link → internal ALB (ADR-001). API Gateway WebSocket API for live status (ADR-007).
 - **Files:** S3 staging bucket, SSE-KMS `aws/s3` + Bucket Keys, presigned POST uploads (15 min) / presigned GET downloads (2 min), multipart above 100 MB (ADR-002/003/004).
 - **Queues:** SQS job queue + task queue, each with DLQ, `maxReceiveCount 3` (ADR-005/008).
-- **Data access:** Drizzle ORM + drizzle-kit migrations, per-service `migrations/` folder, RDS Proxy for all Lambda DB access (ADR-011/014).
+- **Data access:** Npgsql + Dapper with plain-SQL migrations in each service's `migrations/` folder, applied under an advisory lock (ADR-018 supersedes ADR-014's Drizzle); RDS Proxy for all Lambda DB access (ADR-011).
 - **IaC:** Terraform ≥1.15.8, modules + thin `envs/dev|prod`, S3 state backend with native lockfiles from `bootstrap/` (ADR-012).
 - **CI/CD:** GitHub Actions per service with path filters; infra workflow with plan-on-PR / apply-on-merge, manual approval for prod.
 - **Local:** Docker Compose — 3 services, Postgres (init script creates 3 DBs + 3 roles), LocalStack (S3, SQS), workers as local processes.
@@ -147,8 +147,8 @@ Before any milestone is handed over, I run these myself and report results — n
 
 | Gate | What runs | Proves |
 | :-- | :-- | :-- |
-| SV-1 Static | `npm run typecheck` + `npm run lint` across all workspaces; `terraform fmt -check` + `terraform init -backend=false && terraform validate` on every module and both envs; workflow YAML lint; gitleaks scan (docker) | Code compiles, style holds, Terraform is syntactically and referentially valid, no secrets committed |
-| SV-2 Unit | `npm test` in every workspace (vitest) | The TDD's unit list: token issuance/validation, presigned policies, claim logic, status derivation, failure classification |
+| SV-1 Static | `dotnet build` (warnings as errors) + `dotnet format --verify-no-changes`, web `tsc`; `terraform fmt -check` + `terraform init -backend=false && terraform validate` on every module and both envs; workflow YAML lint; gitleaks scan (docker) | Code compiles, style holds, Terraform is syntactically and referentially valid, no secrets committed |
+| SV-2 Unit | `dotnet test --project tests/DocBridge.UnitTests` (xUnit v3) + web `npm test` (vitest) | The TDD's unit list: token issuance/validation, presigned policies, claim logic, status derivation, failure classification |
 | SV-3 Local integration | `docker compose up --build` from clean state, then `scripts/smoke-local.sh`: service health + DB-readiness per service credential, LocalStack bucket/queues exist. From M2 onward this grows into the full local pipeline: presign → upload → submit → fan-out → deliver → status flip, plus double-delivery and checksum-mismatch cases against LocalStack | The demoable flow works end to end locally, including Dockerfiles and per-service DB isolation |
 | SV-4 Boundary honesty | Explicit list, per milestone, of what **cannot** be self-validated (real IAM, VPC Link, RDS Proxy, CloudFront, JWT authorizer behavior) | These land in the milestone's `M{n}-TESTING.md` §2–3 as your verification steps — the split between "verified by me" and "verify on AWS" is always written down |
 
@@ -158,4 +158,4 @@ CI mirrors SV-1/SV-2 on every push, so the gates keep holding after handoff.
 
 - **M0 — code complete, AWS-verified 2026-07-24.** Monorepo + shared package + 3 service skeletons + 3 worker stubs; docker-compose (Postgres 3 DBs/3 roles, LocalStack bucket + queues) + smoke script; Terraform bootstrap + modules (network, rds+proxy, ecr, s3+CloudFront) + `envs/{global,dev,prod}`; CI workflows (per-service, workers, infra plan/apply with prod gate, gitleaks). Self-validated: typecheck, lint, 24 unit tests, `terraform validate` ×3 envs, gitleaks clean, worker bundles build. **Live AWS verification:** state backend bootstrapped, global (ECR) + dev applied cleanly (49 resources, Postgres 17.9 + proxy available — A4 confirmed), all §3 security checks passed (RDS private/encrypted, SSE-KMS + BPA + lifecycle, TLS-only enforced), then destroyed via teardown path (0 billable resources remain). Two real-AWS fixes folded back into the modules: KMS `ViaService` condition instead of the aws/secretsmanager alias lookup (alias doesn't exist in fresh accounts), and `apply_method = "pending-reboot"` on `rds.force_ssl` (perma-diff fix).
 - **Still pending for M0 sign-off:** local docker compose smoke (Docker not yet installed), GitHub repo push + CI green (repo not yet on GitHub, OIDC role not yet created).
-- **Next:** M1 Step 1.1 (auth service, complete, deployed) once M0 is signed off.
+- **M1–M5: code complete on the .NET backend (2026-10-22).** Task plan and TDD gap resolutions: `docs/PLAN-M1-M5.md`. Testing docs: `docs/testing/M1…M5-TESTING.md`. Consolidated self-validation results (local + AWS dev): `docs/testing/M5-TESTING.md` §5.

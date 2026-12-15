@@ -53,9 +53,12 @@ public static class JobEndpoints
         var teams = tasks.Select(t => t.TeamId).Distinct().ToList();
         Mark("expand");
 
-        // Membership per distinct team (service route, as the TDD specifies) plus the docbridge-enabled filter (G12),
-        // all in parallel. The enabled-team list also gives each destination's region.
+        // Membership per distinct team (service route, as the TDD specifies), the docbridge-enabled filter (G12) and
+        // one destination lookup (≤ 20 binder/folder pairs, so constant work), all in parallel. The enabled-team list
+        // also gives each destination's region.
         var enabledTask = platform.GetTeamsAsync(ctx.RawToken(), docbridgeEnabledOnly: true, ctx.RequestAborted);
+        var resolveTask = platform.ResolveDestinationsAsync(
+            tasks.Select(t => (t.BinderId, t.FolderId)).Distinct().ToList(), ctx.RequestAborted);
         var memberChecks = teams.Select(async team => (team, member: await platform.IsMemberAsync(team, userId, ctx.RequestAborted))).ToList();
         var enabled = (await enabledTask).ToDictionary(t => t.Id);
         Mark("enabled-teams");
@@ -72,6 +75,9 @@ public static class JobEndpoints
                 throw new ApiException(403, "TEAM_NOT_ENABLED", $"Team {team} does not have DocBridge enabled");
             }
         }
+        // Checked only after membership, so a non-member can't use this error to learn which binders exist.
+        CheckDestinations(tasks, await resolveTask);
+        Mark("destinations");
 
         var jobId = Guid.CreateVersion7();
         var fileIds = tasks.Select(t => t.FileId).Distinct().ToArray();
@@ -211,6 +217,24 @@ public static class JobEndpoints
             throw ApiException.BadRequest($"A job can contain at most {MaxTasks} tasks");
         }
         return tasks;
+    }
+
+    /// <summary>
+    /// Every destination's binder must exist and belong to the team named with it, and its folder (if any) must be in
+    /// that binder. A binder owned by some other team reads as not found, so the error never reveals other teams'
+    /// binders. Pure: unit-tested.
+    /// </summary>
+    internal static void CheckDestinations(IEnumerable<PlannedTask> tasks, IEnumerable<ResolvedDestination> resolved)
+    {
+        var lookup = resolved.ToDictionary(r => (r.BinderId, r.FolderId));
+        foreach (var (team, binder, folder) in tasks.Select(t => (t.TeamId, t.BinderId, t.FolderId)).Distinct())
+        {
+            if (!lookup.TryGetValue((binder, folder), out var r) || r.TeamId != team || !r.FolderOk)
+            {
+                var where = folder is null ? $"Binder {binder}" : $"Folder {folder} in binder {binder}";
+                throw new ApiException(422, "DESTINATION_NOT_FOUND", $"{where} not found in team {team}");
+            }
+        }
     }
 
     private static async Task<object?> FindByIdempotencyKey(NpgsqlConnection conn, Guid userId, string key) =>

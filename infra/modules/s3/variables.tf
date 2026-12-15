@@ -29,3 +29,9 @@ variable "upload_cors_origins" {
   type        = list(string)
   default     = []
 }
+
+variable "platform_noncurrent_version_days" {
+  description = "Days a deleted or overwritten platform document version is kept for recovery before it expires."
+  type        = number
+  default     = 90
+}
