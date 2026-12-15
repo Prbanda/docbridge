@@ -28,7 +28,7 @@ builder.Services.AddHttpClient("platform", c =>
     })
     .SetHandlerLifetime(Timeout.InfiniteTimeSpan);
 builder.Services.AddSingleton(sp => new ServiceTokenClient(sp.GetRequiredService<IHttpClientFactory>().CreateClient("auth"), authUrl,
-    new ServiceCredentials("docbridge-api", Env.Required("DOCBRIDGE_API_CLIENT_SECRET"), "memberships:read")));
+    new ServiceCredentials("docbridge-api", Env.Required("DOCBRIDGE_API_CLIENT_SECRET"), "memberships:read destinations:read")));
 builder.Services.AddSingleton(sp => new PlatformClient(sp.GetRequiredService<IHttpClientFactory>().CreateClient("platform"),
     sp.GetRequiredService<ServiceTokenClient>()));
 builder.Services.AddSingleton<TeamAccess>();

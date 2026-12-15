@@ -1,5 +1,5 @@
-// API client. The access token lives only in memory (TDD 1.6): a reload or the 15-minute
-// expiry sends the user back to login (refresh tokens are v2).
+// API client. The access token lives only in memory (TDD 1.6): a reload sends the user back to login. Before the
+// 15-minute token expires the app asks for the password again and swaps the new token in place (refresh tokens are v2).
 
 declare global {
   interface Window {
@@ -23,7 +23,7 @@ export class ApiError extends Error {
 }
 
 let token: string | null = null;
-let onUnauthorized: () => void = () => {};
+let onReauth: () => Promise<void> = () => Promise.reject(new Error('signed out'));
 
 export function setToken(value: string | null) {
   token = value;
@@ -33,27 +33,45 @@ export function getToken() {
   return token;
 }
 
-export function setUnauthorizedHandler(handler: () => void) {
-  onUnauthorized = handler;
+/**
+ * What a 401 does: the handler asks the user to sign in again and resolves once a new token is in place (or rejects
+ * if they sign out). The failed request is then retried once, so an expired token mid-batch loses nothing.
+ */
+export function setReauthHandler(handler: () => Promise<void>) {
+  onReauth = handler;
 }
 
-export async function api<T>(path: string, init: { method?: string; body?: unknown; headers?: Record<string, string> } = {}): Promise<T> {
-  const headers: Record<string, string> = { ...(init.headers ?? {}) };
-  if (init.body !== undefined) headers['Content-Type'] = 'application/json';
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`${config.apiBaseUrl}${path}`, {
-    method: init.method ?? (init.body !== undefined ? 'POST' : 'GET'),
-    headers,
-    body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-  });
+type ApiInit = { method?: string; body?: unknown; headers?: Record<string, string> };
+
+export async function api<T>(path: string, init: ApiInit = {}): Promise<T> {
+  let response = await send(path, init);
+  // /auth/* answers 401 for a wrong password: that is the caller's error to show, not an expired session.
+  if (response.status === 401 && token && !path.startsWith('/auth/')) {
+    try {
+      await onReauth();
+    } catch {
+      throw new ApiError(401, 'UNAUTHORIZED', 'Signed out');
+    }
+    response = await send(path, init);
+  }
   const text = await response.text();
   const data = text ? JSON.parse(text) : undefined;
   if (!response.ok) {
-    if (response.status === 401 && token) onUnauthorized();
     const err = data?.error ?? data;
     throw new ApiError(response.status, err?.code ?? 'ERROR', err?.message ?? response.statusText);
   }
   return data as T;
+}
+
+function send(path: string, init: ApiInit): Promise<Response> {
+  const headers: Record<string, string> = { ...(init.headers ?? {}) };
+  if (init.body !== undefined) headers['Content-Type'] = 'application/json';
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return fetch(`${config.apiBaseUrl}${path}`, {
+    method: init.method ?? (init.body !== undefined ? 'POST' : 'GET'),
+    headers,
+    body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+  });
 }
 
 /** Claims from our own JWT (display only; the server validates). */

@@ -17,6 +17,43 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "platform" {
   }
 }
 
+# The final store for clinical documents: a DeleteObject (ingest drops its copy when a concurrent duplicate wins, or
+# any future bug) only adds a delete marker, so a delivered document can be restored by removing the marker.
+resource "aws_s3_bucket_versioning" "platform" {
+  bucket = aws_s3_bucket.platform.id
+
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+# Current versions never expire. Overwritten or deleted versions are kept for the recovery window, then removed, so
+# duplicate-ingest copies don't accumulate.
+resource "aws_s3_bucket_lifecycle_configuration" "platform" {
+  bucket = aws_s3_bucket.platform.id
+
+  rule {
+    id     = "noncurrent-versions-and-markers"
+    status = "Enabled"
+
+    filter {}
+
+    noncurrent_version_expiration {
+      noncurrent_days = var.platform_noncurrent_version_days
+    }
+
+    expiration {
+      expired_object_delete_marker = true
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
+
+  depends_on = [aws_s3_bucket_versioning.platform]
+}
+
 resource "aws_s3_bucket_public_access_block" "platform" {
   bucket                  = aws_s3_bucket.platform.id
   block_public_acls       = true

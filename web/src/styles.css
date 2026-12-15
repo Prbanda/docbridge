@@ -257,3 +257,11 @@ table.contents { width: 100%; border-collapse: separate; border-spacing: 0; back
   .topbar { gap: 12px; }
   .topbar .user-email { display: none; }
 }
+
+/* ---------- re-auth dialog ---------- */
+.reauth { display: grid; gap: 14px; }
+.reauth label { display: grid; gap: 6px; font-weight: 600; font-size: 0.9rem; }
+.reauth input { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+.reauth input[readonly] { background: #f5f6f9; color: var(--muted); }
+.reauth input:focus { outline: 3px solid var(--accent-soft); border-color: var(--accent); }
+.reauth .modal-actions { margin-top: 4px; }

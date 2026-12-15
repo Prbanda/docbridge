@@ -14,7 +14,7 @@ public static class ServiceClientSeeder
     public static readonly (string ClientId, string SecretEnv, string[] Scopes)[] Clients =
     [
         ("delivery-worker", "DELIVERY_WORKER_CLIENT_SECRET", ["documents:ingest"]),
-        ("docbridge-api", "DOCBRIDGE_API_CLIENT_SECRET", ["memberships:read"]),
+        ("docbridge-api", "DOCBRIDGE_API_CLIENT_SECRET", ["memberships:read", "destinations:read"]),
         ("platform-admin", "PLATFORM_ADMIN_CLIENT_SECRET", ["platform:admin"]),
     ];
 

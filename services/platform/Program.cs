@@ -9,7 +9,7 @@ var dataSource = Database.CreateDataSource(Database.ConnectionStringFromEnvironm
 builder.Services.AddSingleton(dataSource);
 builder.Services.AddSingleton(new PlatformStorage(AwsClients.S3(), Env.Required("PLATFORM_BUCKET")));
 builder.Services.AddDocBridgeAuth(Env.Required("AUTH_JWKS_URL"), JwtSettings.FromEnvironment(),
-    "memberships:read", "documents:ingest", "platform:admin");
+    "memberships:read", "destinations:read", "documents:ingest", "platform:admin");
 
 var app = builder.Build();
 app.UsePreflightPassthrough();

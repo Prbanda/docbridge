@@ -1,12 +1,10 @@
-// Demo seed data (TDD 1.2): users plus two teams with study-style binders and nested folders. Folders start empty;
-// every document you see was delivered by a job. Talks only to public APIs (auth register/login/token + platform
-// admin routes), so it works locally and on AWS:
+// Demo seed data (TDD 1.2): users, 5 DocBridge-enabled teams across regions + 1 disabled team, binders, nested folders.
+// Talks only to public APIs (auth register/login/token + platform admin routes), so it works locally and on AWS:
 //
 //   dotnet run --project tools/seed -- --api http://localhost:8080 [--perf]
 //
-// Env: SEED_PASSWORD (demo password), PLATFORM_ADMIN_CLIENT_SECRET (platform-admin service client),
-//      SEED_EMAIL_DOMAIN (default demo.docbridge.test; another domain seeds a fresh, separate set of demo users).
-// --perf also creates perf@<domain> with 50 teams for the <1 s destination-browser check.
+// Env: SEED_PASSWORD (demo user password), PLATFORM_ADMIN_CLIENT_SECRET (platform-admin service client).
+// --perf also creates perf@demo.docbridge.test with 50 teams for the <1 s destination-browser check.
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -15,76 +13,58 @@ using System.Text.Json;
 
 var api = ArgValue("--api") ?? Environment.GetEnvironmentVariable("DOCBRIDGE_API_URL") ?? "http://localhost:8080";
 var password = Environment.GetEnvironmentVariable("SEED_PASSWORD") ?? "Demo-Password-2026";
-var domain = Environment.GetEnvironmentVariable("SEED_EMAIL_DOMAIN") is { Length: > 0 } d ? d : "demo.docbridge.test";
 var adminSecret = Environment.GetEnvironmentVariable("PLATFORM_ADMIN_CLIENT_SECRET")
     ?? throw new InvalidOperationException("PLATFORM_ADMIN_CLIENT_SECRET is required");
 using var http = new HttpClient { BaseAddress = new Uri(api.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(30) };
 
-// alice + pranathi: both teams. bob: Helios only (shares it with them, so he sees their Helios jobs).
-// carol: no team at all, for the "nothing visible / 404" checks.
-var alice = await EnsureUser($"alice@{domain}", "Alice Coordinator");
+var alice = await EnsureUser("alice@demo.docbridge.test", "Alice Coordinator");
 var pranathi = await EnsureUser("pranathidemo@test.com", "pranathidemo");
-var bob = await EnsureUser($"bob@{domain}", "Bob Teammate");
-var carol = await EnsureUser($"carol@{domain}", "Carol Outsider");
-
-// Team → binders → folder paths ("A/B/C" creates the chain; shared prefixes are reused).
-var teams = new (string Name, string Region, bool Bob, (string Binder, string[] Folders)[] Binders)[]
-{
-    ("Helios Therapeutics", "US", true,
-    [
-        ("Study HX-101", ["Protocol/Amendments", "Informed Consent/Approved Versions", "Safety Reports/SUSARs", "Regulatory/IRB-EC Correspondence"]),
-        ("Study HX-204", ["Protocol/Amendments", "Informed Consent/Approved Versions", "Safety Reports/SUSARs", "Regulatory/IRB-EC Correspondence"]),
-    ]),
-    ("Nordlicht Clinical Sites", "DE", false,
-    [
-        ("Site Berlin", ["Investigator CVs", "Training Logs", "Monitoring Visits/2026/Q3"]),
-        ("Site Hamburg", ["Investigator CVs", "Training Logs", "Monitoring Visits/2026/Q3"]),
-    ]),
-};
+var bob = await EnsureUser("bob@demo.docbridge.test", "Bob Teammate");
+var carol = await EnsureUser("carol@demo.docbridge.test", "Carol Outsider");
 
 if ((await Get<JsonElement>("destinations/teams", alice.Token)).GetArrayLength() > 0)
 {
-    Console.WriteLine($"Seed data already present for alice@{domain}; nothing to do.");
+    Console.WriteLine("Seed data already present for alice; nothing to do.");
 }
 else
 {
     var admin = await AdminToken();
-    foreach (var team in teams)
+    var teams = new (string Name, string Region, bool Enabled, bool Bob)[]
     {
-        var teamId = await Create("admin/teams", new { name = team.Name, region = team.Region, docbridgeEnabled = true }, admin);
+        ("Boston General - Oncology", "US", true, true),
+        ("Berlin Charite - Cardiology", "DE", true, true),
+        ("Mayo Clinic - Neurology", "US", true, false),
+        ("Munich Biotech - Phase II", "DE", true, false),
+        ("Toronto Research - Pediatrics", "CA", true, false),
+        ("Legacy Archive (DocBridge disabled)", "US", false, false),
+    };
+    foreach (var t in teams)
+    {
+        var teamId = await Create($"admin/teams", new { name = t.Name, region = t.Region, docbridgeEnabled = t.Enabled }, admin);
         await AddMember(teamId, alice.Id, admin);
         await AddMember(teamId, pranathi.Id, admin);
-        if (team.Bob)
+        if (t.Bob)
         {
             await AddMember(teamId, bob.Id, admin);
         }
-        foreach (var (binderName, paths) in team.Binders)
+        foreach (var binderName in new[] { "Regulatory Binder", "Site Operations Binder" })
         {
             var binderId = await Create($"admin/teams/{teamId}/binders", new { name = binderName }, admin);
-            var created = new Dictionary<string, Guid>();
-            foreach (var path in paths)
-            {
-                Guid? parent = null;
-                var soFar = "";
-                foreach (var part in path.Split('/'))
-                {
-                    soFar = soFar.Length == 0 ? part : $"{soFar}/{part}";
-                    if (!created.TryGetValue(soFar, out var id))
-                    {
-                        id = await Create($"admin/binders/{binderId}/folders", new { name = part, parentFolderId = parent }, admin);
-                        created[soFar] = id;
-                    }
-                    parent = id;
-                }
-            }
+            var regulatory = await Create($"admin/binders/{binderId}/folders", new { name = "Regulatory" }, admin);
+            var irb = await Create($"admin/binders/{binderId}/folders", new { name = "IRB Approvals", parentFolderId = regulatory }, admin);
+            await Create($"admin/binders/{binderId}/folders", new { name = "2026", parentFolderId = irb }, admin);
+            await Create($"admin/binders/{binderId}/folders", new { name = "Protocols" }, admin);
         }
-        Console.WriteLine($"team  {team.Name} ({team.Region}) {teamId}");
+        Console.WriteLine($"team  {t.Name} ({t.Region}) {teamId}");
     }
+    var outsiderTeam = await Create("admin/teams", new { name = "Outsider Lab", region = "US", docbridgeEnabled = true }, admin);
+    await AddMember(outsiderTeam, carol.Id, admin);
+    await Create($"admin/teams/{outsiderTeam}/binders", new { name = "Outsider Binder" }, admin);
 }
 
 if (args.Contains("--perf"))
 {
-    var perf = await EnsureUser($"perf@{domain}", "Perf Fifty Teams");
+    var perf = await EnsureUser("perf@demo.docbridge.test", "Perf Fifty Teams");
     var existing = (await Get<JsonElement>("destinations/teams", perf.Token)).GetArrayLength();
     var admin = await AdminToken();
     for (var i = existing; i < 50; i++)
@@ -93,12 +73,11 @@ if (args.Contains("--perf"))
         await AddMember(teamId, perf.Id, admin);
         await Create($"admin/teams/{teamId}/binders", new { name = "Perf Binder" }, admin);
     }
-    Console.WriteLine($"perf  perf@{domain} has 50 teams");
+    Console.WriteLine("perf  perf@demo.docbridge.test has 50 teams");
 }
 
 Console.WriteLine();
-Console.WriteLine($"Users (password from SEED_PASSWORD): alice@{domain} and pranathidemo@test.com (both teams), " +
-    $"bob@{domain} (Helios only), carol@{domain} (no team)");
+// Console.WriteLine($"Users (password from SEED_PASSWORD): alice@demo.docbridge.test, bob@demo.docbridge.test (shares 2 teams with alice), carol@demo.docbridge.test (shares none)");
 return;
 
 string? ArgValue(string name) => args.SkipWhile(a => a != name).Skip(1).FirstOrDefault();
